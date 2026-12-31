@@ -1,0 +1,331 @@
+<!DOCTYPE html>
+<html lang="ru">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no">
+<title>Injen Micro Engine & Node</title>
+<style>
+  * { box-sizing: border-box; margin: 0; padding: 0; user-select: none; }
+  body { background: #111317; color: #00ffcc; font-family: monospace; overflow: hidden; display: flex; flex-direction: column; height: 100vh; }
+  
+  /* Верхняя панель телеметрии */
+  #hud {
+    padding: 8px 12px;
+    background: #1a1d24;
+    border-bottom: 1px solid #2c313c;
+    display: flex;
+    justify-content: space-between;
+    align-items: center;
+    font-size: 13px;
+  }
+  .badge { background: #00ffcc22; padding: 3px 6px; border: 1px solid #00ffcc; border-radius: 3px; }
+
+  /* Игровой экран */
+  #gameCanvas { flex: 1; width: 100%; display: block; touch-action: none; }
+
+  /* Панель управления и режимов */
+  #controls {
+    background: #1a1d24;
+    border-top: 1px solid #2c313c;
+    padding: 10px;
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+  }
+  .btn-row { display: flex; gap: 6px; justify-content: space-between; }
+  button {
+    flex: 1;
+    background: #252a34;
+    color: #fff;
+    border: 1px solid #3f4756;
+    padding: 10px 4px;
+    font-family: monospace;
+    font-size: 12px;
+    border-radius: 4px;
+  }
+  button.active { background: #00ffcc; color: #111; font-weight: bold; border-color: #00ffcc; }
+  
+  /* Экранное управление персонажем */
+  #dpad { display: grid; grid-template-columns: repeat(3, 1fr); gap: 4px; max-width: 180px; margin: 0 auto; width: 100%; }
+  #dpad button { padding: 12px; font-size: 16px; }
+
+  /* Окно сервера / сохранения */
+  #serverModal {
+    display: none;
+    position: fixed;
+    inset: 15px;
+    background: #161920;
+    border: 2px solid #00ffcc;
+    padding: 15px;
+    flex-direction: column;
+    gap: 10px;
+    z-index: 10;
+  }
+  textarea {
+    flex: 1;
+    background: #0d0f13;
+    color: #00ffcc;
+    border: 1px solid #2c313c;
+    padding: 8px;
+    font-family: monospace;
+    font-size: 12px;
+    resize: none;
+  }
+</style>
+</head>
+<body>
+
+<div id="hud">
+  <span id="stats">TEX: 16B | SCENE: 0B</span>
+  <span class="badge" id="modeLabel">РЕЖИМ: ИГРА</span>
+</div>
+
+<canvas id="gameCanvas"></canvas>
+
+<div id="controls">
+  <div class="btn-row">
+    <button id="btnPlay" class="active" onclick="setMode('play')">ИГРАТЬ</button>
+    <button id="btnBuild" onclick="setMode('build')">СТРОИТЬ</button>
+    <button id="btnColor" onclick="cycleTile()">БЛОК: КРАСН</button>
+    <button id="btnServer" onclick="toggleServer(true)">СЕРВЕР / ФАЙЛ</button>
+  </div>
+  
+  <div id="dpad">
+    <div></div><button onclick="movePlayer(0, -1)">▲</button><div></div>
+    <button onclick="movePlayer(-1, 0)">◄</button>
+    <button onclick="movePlayer(0, 1)">▼</button>
+    <button onclick="movePlayer(1, 0)">►</button>
+  </div>
+</div>
+
+<!-- Модальное окно для сохранения на устройство или раздачи как сервер -->
+<div id="serverModal">
+  <div style="display:flex; justify-content:space-between; align-items:center;">
+    <strong>УЗЕЛ ДАННЫХ (REDMI NODE)</strong>
+    <button style="flex:0; padding:4px 10px;" onclick="toggleServer(false)">X</button>
+  </div>
+  <p style="font-size:11px; color:#aaa;">Байткод сцены (по 4 байта на объект). Можно сохранить в память телефона или скопировать для передачи:</p>
+  <textarea id="sceneData" readonly></textarea>
+  <div class="btn-row">
+    <button onclick="saveToStorage()">В ПАМЯТЬ УСТРОЙСТВА</button>
+    <button onclick="downloadFile()">СКАЧАТЬ .BIN</button>
+  </div>
+  <div class="btn-row">
+    <button onclick="loadFromStorage()">ЗАГРУЗИТЬ ИЗ ПАМЯТИ</button>
+    <button onclick="clearWorld()">ОЧИСТИТЬ МИР</button>
+  </div>
+</div>
+
+<script>
+const canvas = document.getElementById('gameCanvas');
+const ctx = canvas.getContext('2d');
+
+// 16-байтная палитра текстур (4 варианта по 4 байта)
+const TEXTURE_16B = [
+  ['#ff2a2a', '#2aff2a'], // 0: Красно-зеленый треугольный тайл
+  ['#2aff2a', '#2a55ff'], // 1: Зелено-синий
+  ['#ffaa00', '#ff2a2a'], // 2: Оранжево-красный
+  ['#00ffcc', '#252a34']  // 3: Кибер-блок
+];
+const TILE_NAMES = ['КРАСН', 'СИНИЙ', 'ОРАНЖ', 'НЕОН'];
+
+let mode = 'play'; // 'play' или 'build'
+let currentTileType = 0;
+
+// Координаты игрока в сетке
+let player = { x: 2, y: 2 };
+
+// Мир: массив объектов {x, y, type} -> 4 байта на объект
+let world = [
+  { x: 1, y: 1, type: 0 },
+  { x: 3, y: 2, type: 1 },
+  { x: 2, y: 4, type: 2 }
+];
+
+let cellSize = 40;
+let cols = 10;
+let rows = 10;
+
+function resize() {
+  canvas.width = canvas.clientWidth;
+  canvas.height = canvas.clientHeight;
+  cols = 10;
+  cellSize = Math.floor(canvas.width / cols);
+  rows = Math.floor(canvas.height / cellSize);
+  draw();
+}
+window.addEventListener('resize', resize);
+
+function setMode(newMode) {
+  mode = newMode;
+  document.getElementById('btnPlay').classList.toggle('active', mode === 'play');
+  document.getElementById('btnBuild').classList.toggle('active', mode === 'build');
+  document.getElementById('modeLabel').innerText = mode === 'play' ? 'РЕЖИМ: ИГРА' : 'РЕЖИМ: СТРОЙКА';
+}
+
+function cycleTile() {
+  currentTileType = (currentTileType + 1) % TEXTURE_16B.length;
+  document.getElementById('btnColor').innerText = 'БЛОК: ' + TILE_NAMES[currentTileType];
+}
+
+function movePlayer(dx, dy) {
+  const nx = player.x + dx;
+  const ny = player.y + dy;
+  if (nx >= 0 && nx < cols && ny >= 0 && ny < rows) {
+    player.x = nx;
+    player.y = ny;
+    draw();
+  }
+}
+
+// Обработка нажатия на экран для строительства
+canvas.addEventListener('pointerdown', (e) => {
+  const rect = canvas.getBoundingClientRect();
+  const gx = Math.floor((e.clientX - rect.left) / cellSize);
+  const gy = Math.floor((e.clientY - rect.top) / cellSize);
+
+  if (mode === 'build') {
+    const idx = world.findIndex(b => b.x === gx && b.y === gy);
+    if (idx !== -1) {
+      world.splice(idx, 1); // Удалить блок, если уже стоит
+    } else {
+      world.push({ x: gx, y: gy, type: currentTileType });
+    }
+    updateTelemetry();
+    draw();
+  } else {
+    // В режиме игры тап по экрану двигает персонажа в сторону нажатия
+    if (Math.abs(gx - player.x) > Math.abs(gy - player.y)) {
+      movePlayer(gx > player.x ? 1 : -1, 0);
+    } else if (gy !== player.y) {
+      movePlayer(0, gy > player.y ? 1 : -1);
+    }
+  }
+});
+
+// Отрисовка 16-байтного тайла из двух треугольников
+function drawTriangleTile(gx, gy, type) {
+  const x = gx * cellSize;
+  const y = gy * cellSize;
+  const colors = TEXTURE_16B[type] || TEXTURE_16B[0];
+
+  // Верхний левый треугольник
+  ctx.fillStyle = colors[0];
+  ctx.beginPath();
+  ctx.moveTo(x, y);
+  ctx.lineTo(x + cellSize, y);
+  ctx.lineTo(x, y + cellSize);
+  ctx.closePath();
+  ctx.fill();
+
+  // Нижний правый треугольник
+  ctx.fillStyle = colors[1];
+  ctx.beginPath();
+  ctx.moveTo(x + cellSize, y);
+  ctx.lineTo(x + cellSize, y + cellSize);
+  ctx.lineTo(x, y + cellSize);
+  ctx.closePath();
+  ctx.fill();
+
+  // Сетка граней
+  ctx.strokeStyle = '#888';
+  ctx.lineWidth = 1;
+  ctx.strokeRect(x, y, cellSize, cellSize);
+}
+
+function draw() {
+  ctx.fillStyle = '#111317';
+  ctx.fillRect(0, 0, canvas.width, canvas.height);
+
+  // Сетка
+  ctx.strokeStyle = '#1d2129';
+  ctx.lineWidth = 1;
+  for (let x = 0; x <= cols; x++) {
+    ctx.beginPath(); ctx.moveTo(x * cellSize, 0); ctx.lineTo(x * cellSize, rows * cellSize); ctx.stroke();
+  }
+  for (let y = 0; y <= rows; y++) {
+    ctx.beginPath(); ctx.moveTo(0, y * cellSize); ctx.lineTo(cols * cellSize, y * cellSize); ctx.stroke();
+  }
+
+  // Отрисовка блоков мира
+  for (const b of world) {
+    drawTriangleTile(b.x, b.y, b.type);
+  }
+
+  // Отрисовка персонажа
+  const px = player.x * cellSize + cellSize / 2;
+  const py = player.y * cellSize + cellSize / 2;
+  ctx.fillStyle = '#ffffff';
+  ctx.beginPath();
+  ctx.arc(px, py, cellSize * 0.35, 0, Math.PI * 2);
+  ctx.fill();
+  ctx.strokeStyle = '#00ffcc';
+  ctx.lineWidth = 2;
+  ctx.stroke();
+}
+
+function updateTelemetry() {
+  const sceneBytes = world.length * 4;
+  document.getElementById('stats').innerText = `TEX: 16B | SCENE: ${sceneBytes}B`;
+}
+
+// Упаковка в байты (по 4 байта на блок: [X, Y, TYPE, FLAGS])
+function encodeWorldBytes() {
+  const buffer = new Uint8Array(world.length * 4);
+  world.forEach((b, i) => {
+    buffer[i * 4] = b.x;
+    buffer[i * 4 + 1] = b.y;
+    buffer[i * 4 + 2] = b.type;
+    buffer[i * 4 + 3] = 0x01; // Флаг активности
+  });
+  return buffer;
+}
+
+function toggleServer(show) {
+  const modal = document.getElementById('serverModal');
+  modal.style.display = show ? 'flex' : 'none';
+  if (show) {
+    const bytes = encodeWorldBytes();
+    const hex = Array.from(bytes).map(b => b.toString(16).padStart(2, '0').toUpperCase()).join(' ');
+    document.getElementById('sceneData').value = `SIZE: ${bytes.length} BYTES\nHEX DUMP:\n${hex || 'EMPTY'}`;
+  }
+}
+
+function saveToStorage() {
+  localStorage.setItem('injen_world_v1', JSON.stringify(world));
+  alert('Мир записан в память устройства (' + (world.length * 4) + ' байт).');
+}
+
+function loadFromStorage() {
+  const saved = localStorage.getItem('injen_world_v1');
+  if (saved) {
+    world = JSON.parse(saved);
+    updateTelemetry();
+    draw();
+    toggleServer(false);
+  } else {
+    alert('Сохранений не найдено.');
+  }
+}
+
+function downloadFile() {
+  const bytes = encodeWorldBytes();
+  const blob = new Blob([bytes], { type: 'application/octet-stream' });
+  const a = document.createElement('a');
+  a.href = URL.createObjectURL(blob);
+  a.download = 'scene.bin';
+  a.click();
+}
+
+function clearWorld() {
+  world = [];
+  updateTelemetry();
+  draw();
+  toggleServer(true);
+}
+
+resize();
+updateTelemetry();
+</script>
+</body>
+</html>
